@@ -127,10 +127,23 @@ var deployCmd = &cobra.Command{
 		reqBody, _ := json.Marshal(req)
 
 		url := fmt.Sprintf("http://%s/v1/sessions", cfg.Network.ControlBind)
+		if deployWait == 0 {
+			// Fail fast means: do not even queue behind the daemon's capacity semaphore.
+			full, cerr := daemonAtCapacity(cfg.Network.ControlBind)
+			if cerr == nil && full {
+				failCapacityExceeded("daemon at max_global_vms (--wait=0, no request queued)")
+			}
+		}
 		ctx := cmd.Context()
-		if deployWait >= 0 {
+		if deployWait > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, deployWait)
+			defer cancel()
+		} else if deployWait == 0 {
+			// Fail fast was decided by the capacity pre-check above; still bound the spawn itself
+			// (a first image unpack can take ~30 s).
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
 			defer cancel()
 		}
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
@@ -190,6 +203,33 @@ var deployCmd = &cobra.Command{
 	},
 }
 
+// daemonAtCapacity reads GET /v1/capacity; an error means the daemon predates the endpoint.
+func daemonAtCapacity(controlBind string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+controlBind+"/v1/capacity", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("capacity endpoint status %d", resp.StatusCode)
+	}
+	var c struct {
+		Active   int `json:"active_sessions"`
+		Inflight int `json:"inflight_acquires"`
+		Max      int `json:"max_global_vms"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&c); err != nil {
+		return false, err
+	}
+	return c.Active+c.Inflight >= c.Max, nil
+}
+
 func init() {
 	rootCmd.AddCommand(deployCmd)
 	deployCmd.Flags().StringVar(&deployImage, "image", "docker.io/library/alpine:latest", "Image to deploy")
@@ -198,5 +238,5 @@ func init() {
 	deployCmd.Flags().IntVar(&deployTimeout, "timeout", 0, "Idle timeout in seconds")
 	deployCmd.Flags().IntVar(&absoluteDeployTimeout, "absolute-timeout", 0, "Absolute timeout in seconds")
 	deployCmd.Flags().StringSliceVarP(&deployPublish, "publish", "p", nil, "Publish a port (e.g. 8080:80, :80, 1.2.3.4:8080:80)")
-	deployCmd.Flags().DurationVar(&deployWait, "wait", 30*time.Second, "How long to wait for a free microVM slot before failing with exit 75 (0 = fail fast, negative = wait forever)")
+	deployCmd.Flags().DurationVar(&deployWait, "wait", 30*time.Second, "How long to wait for a free microVM slot before failing with exit 75 (0 = fail fast via GET /v1/capacity, negative = wait forever)")
 }

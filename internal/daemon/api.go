@@ -47,6 +47,7 @@ func NewControlPlaneHandler(
 	mux.HandleFunc("PUT /v1/sessions/", h.handleHeartbeat)        // /v1/sessions/{id}/heartbeat
 
 	mux.HandleFunc("POST /v1/images/warm", h.handleWarmImage)
+	mux.HandleFunc("GET /v1/capacity", h.handleCapacity)
 	
 	return mux
 }
@@ -156,6 +157,18 @@ func (h *ControlPlaneHandler) handleHeartbeat(w http.ResponseWriter, r *http.Req
 		ProxyAddress string             `json:"proxy_address"`
 		PortMappings []herd.PortMapping `json:"port_mappings,omitempty"`
 	}
+
+// handleCapacity lets clients read the admission ceiling before deploying, so "fail fast" does not
+// need to start a spawn that the daemon will hold until a slot frees.
+func (h *ControlPlaneHandler) handleCapacity(w http.ResponseWriter, r *http.Request) {
+	active, inflight, max := h.pool.Capacity()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{
+		"active_sessions":   active,
+		"inflight_acquires": inflight,
+		"max_global_vms":    max,
+	})
+}
 
 func (h *ControlPlaneHandler) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	RecordAcquireRequest()
