@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/herd-core/herd/internal/config"
 	"github.com/spf13/cobra"
@@ -19,10 +22,21 @@ var (
 	deployImage   string
 	deployTimeout int
 	absoluteDeployTimeout int
-	deployCommand []string
-	deployEnv     []string
-	deployPublish []string
+	deployCommand         []string
+	deployEnv             []string
+	deployPublish         []string
+	// deployWait bounds how long the CLI waits for a microVM slot when the daemon is at capacity.
+	// 0 fails fast, a negative value waits forever (the historical behaviour).
+	deployWait time.Duration
 )
+
+// exitCapacityExceeded is the typed failure for "the daemon is at max_global_vms" (EX_TEMPFAIL).
+const exitCapacityExceeded = 75
+
+func failCapacityExceeded(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "CAPACITY_EXCEEDED: "+format+"\n", args...)
+	os.Exit(exitCapacityExceeded)
+}
 
 var deployCmd = &cobra.Command{
 	Use:   "deploy",
@@ -113,8 +127,21 @@ var deployCmd = &cobra.Command{
 		reqBody, _ := json.Marshal(req)
 
 		url := fmt.Sprintf("http://%s/v1/sessions", cfg.Network.ControlBind)
-		resp, err := http.Post(url, "application/json", bytes.NewReader(reqBody))
+		ctx := cmd.Context()
+		if deployWait >= 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, deployWait)
+			defer cancel()
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
 		if err != nil {
+			log.Fatalf("failed to build deploy request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(httpReq)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				failCapacityExceeded("no microVM slot within --wait=%s (daemon at capacity or unreachable)", deployWait)
+			}
 			log.Fatalf("failed to deploy: %v", err)
 		}
 		defer func() {
@@ -125,6 +152,12 @@ var deployCmd = &cobra.Command{
 
 		if resp.StatusCode != 200 {
 			body, _ := io.ReadAll(resp.Body)
+			var rejection struct {
+				Error string `json:"error"`
+			}
+			if resp.StatusCode == http.StatusTooManyRequests || (json.Unmarshal(body, &rejection) == nil && rejection.Error == "capacity_exceeded") {
+				failCapacityExceeded("daemon at max_global_vms (status %v): %s", resp.Status, strings.TrimSpace(string(body)))
+			}
 			log.Fatalf("daemon rejected request (status %v): %s", resp.Status, body)
 		}
 
@@ -165,4 +198,5 @@ func init() {
 	deployCmd.Flags().IntVar(&deployTimeout, "timeout", 0, "Idle timeout in seconds")
 	deployCmd.Flags().IntVar(&absoluteDeployTimeout, "absolute-timeout", 0, "Absolute timeout in seconds")
 	deployCmd.Flags().StringSliceVarP(&deployPublish, "publish", "p", nil, "Publish a port (e.g. 8080:80, :80, 1.2.3.4:8080:80)")
+	deployCmd.Flags().DurationVar(&deployWait, "wait", 30*time.Second, "How long to wait for a free microVM slot before failing with exit 75 (0 = fail fast, negative = wait forever)")
 }

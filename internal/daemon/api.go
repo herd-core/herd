@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -191,6 +192,14 @@ func (h *ControlPlaneHandler) handleCreateSession(w http.ResponseWriter, r *http
 	if err != nil {
 		RecordAcquireFailure()
 		h.logger.Error("session_acquire_failed", map[string]any{"session_id": sessionID, "error": err})
+		// The pool waits for a ticket until the request context ends; surface that as a typed
+		// 429 instead of a generic 500 so clients can distinguish capacity from failure.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "capacity_exceeded", "message": err.Error()})
+			return
+		}
 		http.Error(w, fmt.Sprintf("failed to acquire session: %v", err), http.StatusInternalServerError)
 		return
 	}
