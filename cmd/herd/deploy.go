@@ -144,6 +144,12 @@ var deployCmd = &cobra.Command{
 		resp, err := http.DefaultClient.Do(httpReq)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
+				if deployWait == 0 {
+					// Capacity was verified a moment ago, so this is a spawn that did not finish
+					// (first unpack, slow boot) — not a capacity rejection.
+					fmt.Fprintln(os.Stderr, "ERROR: spawn did not complete within 60s after passing the capacity check (--wait=0); retry or use --wait")
+					os.Exit(1)
+				}
 				failCapacityExceeded("no microVM slot within --wait=%s (daemon at capacity or unreachable)", deployWait)
 			}
 			log.Fatalf("failed to deploy: %v", err)
