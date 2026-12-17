@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ func NewControlPlaneHandler(controller *Controller) http.Handler {
 	mux.HandleFunc("GET /healthz", api.handleHealthCheck)
 	mux.HandleFunc("POST /v1/sessions", api.handleCreateSession)
 	mux.HandleFunc("GET /v1/sessions", api.handleListSessions)
+	mux.HandleFunc("GET /v1/capacity", api.handleCapacity)
 	mux.HandleFunc("DELETE /v1/sessions/{id}", api.handleDeleteSession)    // /v1/sessions/{id}
 	mux.HandleFunc("GET /v1/sessions/{id}/logs", api.handleLogsSession)    // /v1/sessions/{id}/logs
 	mux.HandleFunc("POST /v1/sessions/{id}/exec", api.handleExecSession)   // /v1/sessions/{id}/exec
@@ -111,6 +113,14 @@ func (api *ControlPlaneAPI) handleCreateSession(w http.ResponseWriter, r *http.R
 
 	resp, err := api.cntrl.CreateSession(r.Context(), req)
 	if err != nil {
+		// The pool waits for a ticket until the request context ends; surface that as a typed
+		// 429 instead of a generic 500 so clients can distinguish capacity from failure.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "capacity_exceeded", "message": err.Error()})
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -119,6 +129,18 @@ func (api *ControlPlaneAPI) handleCreateSession(w http.ResponseWriter, r *http.R
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		api.cntrl.logger.Error("failed_to_encode_create_response", map[string]any{"error": err, "session_id": resp.SessionID})
 	}
+}
+
+// handleCapacity lets clients read the admission ceiling before deploying, so "fail fast" does not
+// need to start a spawn that the daemon will hold until a slot frees.
+func (api *ControlPlaneAPI) handleCapacity(w http.ResponseWriter, r *http.Request) {
+	active, inflight, max := api.cntrl.Pool().Capacity()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{
+		"active_sessions":   active,
+		"inflight_acquires": inflight,
+		"max_global_vms":    max,
+	})
 }
 
 func (api *ControlPlaneAPI) handleDeleteSession(w http.ResponseWriter, r *http.Request) {

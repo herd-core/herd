@@ -343,6 +343,14 @@ func (p *Pool[C]) Stats() PoolStats {
 	}
 }
 
+// Capacity reports the admission ceiling and its occupancy: pinned sessions, acquires that are
+// still waiting for a ticket, and the configured maximum (max_global_vms).
+func (p *Pool[C]) Capacity() (active, inflight, max int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.registry.Len(), len(p.inflight), cap(p.tickets)
+}
+
 func (p *Pool[C]) Shutdown(ctx context.Context) error {
 	p.cancel()
 	close(p.done)
